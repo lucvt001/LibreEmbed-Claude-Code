@@ -73,10 +73,10 @@ Per task:
 
 1. Build with `arm-none-eabi-gcc -fstack-usage` to get per-function stack usage
 2. Walk the task's call graph; sum the per-function usage for the deepest path
-3. Add safety margin: 30% for plain task, 50% if the task can be preempted to a deep ISR
-4. Add ISR stack usage (FreeRTOS Cortex-M port uses MSP for ISRs; Zephyr uses per-task or per-CPU depending on config)
+3. Add safety margin: 30%, or 50% if the deepest path is uncertain (recursion, function pointers, `printf`)
+4. Budget ISR stack separately: the FreeRTOS Cortex-M port runs ISRs on the main stack (MSP), so nested ISR usage is counted once there, not in every task. Zephyr uses per-CPU or per-task stacks depending on config
 
-For Cortex-M with FPU, lazy stacking is the default but adds 132 bytes per FPU-using task on first context save. Account for it.
+Each task stack also holds its saved context: about 208 bytes on the Cortex-M4F port if the task uses the FPU, about 72 if it does not.
 
 ### Watchdog patterns
 
@@ -135,7 +135,7 @@ Task graph (FreeRTOS):
     worst-case period: 1 ms
 
   [LoggerTask]   prio 3            stack 2048B
-    blocked on: SensorQueue (size 200 samples = 200 ms buffer)
+    blocked on: SensorQueue (size 100 samples = 100 ms buffer, 2x the 50 ms SD write stall)
     wake -> drain queue -> write to SD via SDIO DMA
     worst-case period: 50 ms (writes batched)
 
@@ -232,7 +232,13 @@ Queues are the primary inter-task communication mechanism. Copy semantics: data 
 /* Create a queue of 8 sensor_reading_t structures */
 typedef struct { int32_t temp_mC; uint32_t timestamp; } sensor_reading_t;
 
-QueueHandle_t q_sensor = xQueueCreate(8, sizeof(sensor_reading_t));
+static QueueHandle_t q_sensor;
+
+void sensor_queue_init(void)   /* Call before starting the scheduler */
+{
+    q_sensor = xQueueCreate(8, sizeof(sensor_reading_t));
+    configASSERT(q_sensor != NULL);
+}
 
 /* Producer task (sensor reader) */
 void sensor_task(void *arg)
@@ -276,16 +282,23 @@ void display_task(void *arg)
 ```c
 static SemaphoreHandle_t s_uart_rx_sem;
 
-void uart_rx_task(void *arg)
+/* Call before enabling the USART interrupt and before starting the scheduler */
+void uart_rx_init(void)
 {
     s_uart_rx_sem = xSemaphoreCreateBinary();
+    configASSERT(s_uart_rx_sem != NULL);
+}
+
+void uart_rx_task(void *arg)
+{
     for (;;) {
         xSemaphoreTake(s_uart_rx_sem, portMAX_DELAY);
         process_received_data();
     }
 }
 
-/* ISR: give semaphore, yield if higher-priority task unblocked */
+/* ISR: give semaphore, yield if higher-priority task unblocked.
+   DR is the STM32F4 name; STM32G4 and other newer parts use RDR. */
 void USART1_IRQHandler(void)
 {
     store_byte_in_ring_buffer(USART1->DR & 0xFF);
@@ -325,10 +338,15 @@ Synchronize multiple events before proceeding:
 
 static EventGroupHandle_t s_startup_events;
 
-void startup_task(void *arg)
+/* Call before starting the scheduler, so the init tasks never see a NULL handle */
+void startup_events_init(void)
 {
     s_startup_events = xEventGroupCreate();
+    configASSERT(s_startup_events != NULL);
+}
 
+void startup_task(void *arg)
+{
     /* Wait for all three events before starting main loop */
     EventBits_t bits = xEventGroupWaitBits(
         s_startup_events,
@@ -363,7 +381,7 @@ Lightweight alternative to semaphore for task-to-task signaling (no extra object
 static TaskHandle_t s_sensor_task_handle;
 
 /* From ISR: */
-BaseType_t woken;
+BaseType_t woken = pdFALSE;
 vTaskNotifyGiveFromISR(s_sensor_task_handle, &woken);
 portYIELD_FROM_ISR(woken);
 

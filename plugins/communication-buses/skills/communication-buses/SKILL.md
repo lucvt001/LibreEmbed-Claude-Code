@@ -45,13 +45,15 @@ Slave holds SCL low to gain processing time. Master must wait. STM32 hardware I2
 When SDA is stuck low (slave hung mid-transfer):
 
 ```
-1. Configure SDA + SCL as GPIO (out of AF)
-2. Pulse SCL low → high, 9-16 times
-3. Check if SDA released (high)
-4. If yes: generate STOP (SCL high, SDA low → high)
-5. Restore SDA + SCL to AF
-6. Re-init the I2C peripheral
+1. Configure SDA + SCL as GPIO (out of AF),
+   as open-drain outputs, both released (high)
+2. Pulse SCL low → high, up to 9 times; stop as soon as SDA is high
+3. Generate STOP: SCL low, SDA low, SCL high, SDA high
+4. Restore SDA + SCL to AF and re-init the I2C peripheral
+5. SDA still low: report a fault, do not retry forever
 ```
+
+Do this at start-up too: an MCU reset during a read leaves the slave holding SDA. Code: `i2c_bus_recover()` below.
 
 ## SPI reference
 
@@ -64,7 +66,7 @@ When SDA is stuck low (slave hung mid-transfer):
 | 2 | 1 | 0 | High | Falling edge |
 | 3 | 1 | 1 | High | Rising edge |
 
-Most sensors: mode 0 or 3. Always verify against datasheet — wrong mode silently corrupts every byte.
+Many sensors support modes 0 and 3. Do not assume it: smart power switches, gate drivers and some ADCs need mode 1. Read the clock edges in the datasheet's timing diagram — wrong mode silently corrupts every byte.
 
 ### CS line patterns
 
@@ -149,7 +151,9 @@ typedef struct {
     uint16_t tail;
 } ringbuf_t;
 
-// ISR
+// ISR (STM32F4 registers). STM32G4, L4, H7 and other newer parts have ISR and RDR
+// in place of SR and DR, and an overrun is cleared by writing USART_ICR_ORECF to
+// ICR. Reading the data register does not clear it there, so the ISR would re-enter.
 void USART2_IRQHandler(void) {
     if (USART2->SR & USART_SR_RXNE) {
         uint8_t byte = USART2->DR;
@@ -204,7 +208,7 @@ For 500 kbps on 42 MHz APB clock:
 
 ### Filter banks
 
-For STM32 bxCAN:
+For STM32 bxCAN (F4 and similar; not FDCAN parts):
 - 14 filter banks per CAN peripheral
 - Each bank: 16-bit list mode (4 IDs) OR 16-bit mask mode (2 ID/mask pairs) OR 32-bit list (2 IDs) OR 32-bit mask (1 ID/mask)
 
@@ -215,10 +219,19 @@ Configure for the IDs you actually consume. Other IDs dropped at the controller 
 ```
 Active → Passive (TX error count > 127): sends recessive error frames only
 Active → Bus-off (TX error count > 255): controller stops
-Bus-off → Active (after 128 × 11 recessive bits): automatic recovery
+Bus-off → Active: 128 × 11 recessive bits, counted only after the controller is allowed to restart
 ```
 
-Driver must detect bus-off and either wait for auto-recovery OR explicitly re-init. Auto-recovery is safer for production.
+Who allows the restart depends on the controller:
+
+| Controller | After bus-off |
+|---|---|
+| STM32 FDCAN (Bosch M_CAN) | Sets `CCCR.INIT` and **stays off the bus until software clears it**: `HAL_FDCAN_Stop()`, then `HAL_FDCAN_Start()` |
+| STM32 bxCAN, `AutoBusOff = DISABLE` | Stays off until software enters and leaves initialisation mode: `HAL_CAN_Stop()`, then `HAL_CAN_Start()` |
+| STM32 bxCAN, `AutoBusOff = ENABLE` | Hardware restarts by itself |
+
+Detect bus-off in the driver, restart from a task, and wait longer after each repeat (for example 100 ms, doubling to
+1.6 s) so that a faulty node does not keep disturbing the bus. Assume frames waiting to be sent are lost.
 
 ## USB reference
 
@@ -307,28 +320,55 @@ HAL_StatusTypeDef sensor_read_reg(I2C_HandleTypeDef *hi2c,
                                    uint8_t dev_addr, uint8_t reg,
                                    uint8_t *out, uint16_t len)
 {
-    HAL_StatusTypeDef s;
-    s = HAL_I2C_Master_Transmit(hi2c, dev_addr << 1, &reg, 1, I2C_TIMEOUT_MS);
-    if (s != HAL_OK) { return s; }
-    return HAL_I2C_Master_Receive(hi2c, (dev_addr << 1) | 1,
-                                   out, len, I2C_TIMEOUT_MS);
+    /* Mem_Read sends a repeated START after the register address. Master_Transmit followed by
+       Master_Receive puts a STOP there, which some devices do not accept. */
+    return HAL_I2C_Mem_Read(hi2c, dev_addr << 1, reg, I2C_MEMADD_SIZE_8BIT,
+                            out, len, I2C_TIMEOUT_MS);
 }
 
-/* I2C bus recovery: toggle SCL 9 times to release stuck SDA */
-void i2c_bus_recover(GPIO_TypeDef *scl_port, uint16_t scl_pin,
-                     GPIO_TypeDef *sda_port, uint16_t sda_pin)
+typedef struct {
+    GPIO_TypeDef *scl_port;
+    uint16_t      scl_pin;
+    GPIO_TypeDef *sda_port;
+    uint16_t      sda_pin;
+} i2c_pins_t;
+
+/* Free a bus whose slave holds SDA low. Needs external pull-ups, and HAL_I2C_MspInit() must set the pins
+   to their alternate function, as CubeMX code does. Returns false if SDA is still stuck.
+   Uses HAL_Delay(): do not call it from an ISR or while the tick interrupt is masked. */
+bool i2c_bus_recover(I2C_HandleTypeDef *hi2c, const i2c_pins_t *p)
 {
-    for (int i = 0; i < 9; i++) {
-        HAL_GPIO_WritePin(scl_port, scl_pin, GPIO_PIN_SET);
+    (void)HAL_I2C_DeInit(hi2c);
+
+    /* Release both lines before they become outputs */
+    HAL_GPIO_WritePin(p->scl_port, p->scl_pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(p->sda_port, p->sda_pin, GPIO_PIN_SET);
+    GPIO_InitTypeDef io = { .Mode = GPIO_MODE_OUTPUT_OD, .Pull = GPIO_NOPULL, .Speed = GPIO_SPEED_FREQ_LOW };
+    io.Pin = p->scl_pin;
+    HAL_GPIO_Init(p->scl_port, &io);
+    io.Pin = p->sda_pin;
+    HAL_GPIO_Init(p->sda_port, &io);
+    HAL_Delay(1);
+
+    for (int i = 0; i < 9 && HAL_GPIO_ReadPin(p->sda_port, p->sda_pin) == GPIO_PIN_RESET; i++) {
+        HAL_GPIO_WritePin(p->scl_port, p->scl_pin, GPIO_PIN_RESET);
         HAL_Delay(1);
-        HAL_GPIO_WritePin(scl_port, scl_pin, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(p->scl_port, p->scl_pin, GPIO_PIN_SET);
         HAL_Delay(1);
     }
-    /* Generate STOP: SDA low→high while SCL high */
-    HAL_GPIO_WritePin(sda_port, sda_pin, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(scl_port, scl_pin, GPIO_PIN_SET);
+
+    /* STOP: SDA rises while SCL is high. SDA may only fall while SCL is low. */
+    HAL_GPIO_WritePin(p->scl_port, p->scl_pin, GPIO_PIN_RESET);
     HAL_Delay(1);
-    HAL_GPIO_WritePin(sda_port, sda_pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(p->sda_port, p->sda_pin, GPIO_PIN_RESET);
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(p->scl_port, p->scl_pin, GPIO_PIN_SET);
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(p->sda_port, p->sda_pin, GPIO_PIN_SET);
+    HAL_Delay(1);
+
+    bool released = HAL_GPIO_ReadPin(p->sda_port, p->sda_pin) == GPIO_PIN_SET;
+    return (HAL_I2C_Init(hi2c) == HAL_OK) && released;   /* MspInit restores the alternate function */
 }
 ```
 
@@ -355,10 +395,17 @@ void spi_dma_init(void)
 
 bool spi_transfer(const uint8_t *tx, uint8_t *rx, uint16_t len)
 {
+    (void)xSemaphoreTake(s_spi_done, 0);   /* Drop a stale signal from an earlier timeout */
+
     spi_cs_assert();
-    HAL_SPI_TransmitReceive_DMA(&hspi1, (uint8_t *)tx, rx, len);
-    /* Block task until DMA complete (max 10ms) */
-    bool ok = xSemaphoreTake(s_spi_done, pdMS_TO_TICKS(10)) == pdTRUE;
+    bool ok = HAL_SPI_TransmitReceive_DMA(&hspi1, (uint8_t *)tx, rx, len) == HAL_OK;
+    if (ok) {
+        /* Block task until DMA complete (max 10ms) */
+        ok = xSemaphoreTake(s_spi_done, pdMS_TO_TICKS(10)) == pdTRUE;
+        if (!ok) {
+            (void)HAL_SPI_Abort(&hspi1);   /* Stop the DMA before rx goes out of scope */
+        }
+    }
     spi_cs_deassert();
     return ok;
 }
@@ -370,15 +417,42 @@ Most reliable pattern for variable-length UART frames at high baud:
 
 ```c
 #define DMA_RX_BUF  256U
-static uint8_t  s_dma_rx[DMA_RX_BUF];
-static uint32_t s_rx_wr = 0U;  /* Written by IDLE ISR */
-static uint32_t s_rx_rd = 0U;  /* Read by application  */
+static uint8_t           s_dma_rx[DMA_RX_BUF];
+static volatile uint32_t s_rx_wr = 0U;          /* Written by the RX event callback (ISR) */
+static uint32_t          s_rx_rd = 0U;          /* Used by the reading task only */
+static volatile bool     s_rx_stopped = false;  /* Set by the error callback (ISR) */
+static volatile uint32_t s_rx_errors = 0U;
 
-void uart_dma_init(UART_HandleTypeDef *hu)
+/* Call at start-up and again from the reading task after an error. The RX DMA
+   channel must be configured in circular mode. Leave the half-transfer interrupt
+   on: without it, a burst of exactly DMA_RX_BUF bytes looks like an empty buffer. */
+bool uart_rx_start(UART_HandleTypeDef *hu)
 {
-    /* Start DMA receive in circular mode — never needs restart */
-    HAL_UARTEx_ReceiveToIdle_DMA(hu, s_dma_rx, DMA_RX_BUF);
-    __HAL_DMA_DISABLE_IT(hu->hdmarx, DMA_IT_HT);  /* Disable half-transfer */
+    s_rx_wr = 0U;
+    s_rx_rd = 0U;
+    s_rx_stopped = false;
+    if (HAL_UARTEx_ReceiveToIdle_DMA(hu, s_dma_rx, DMA_RX_BUF) != HAL_OK) {
+        s_rx_stopped = true;   /* Try again on the next uart_rx_service() call */
+        return false;
+    }
+    return true;
+}
+
+/* Any framing, noise, parity or overrun error makes the HAL abort DMA reception
+   (HAL_UART_IRQHandler; the same on F4, G0, G4, H7 and L4). Nothing more is received until it
+   is restarted. One noise pulse on an RS-485 line is enough to trigger this. */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *hu)
+{
+    (void)hu;                  /* With several UARTs, check hu->Instance here */
+    s_rx_errors++;
+    s_rx_stopped = true;
+}
+
+/* Call from the reading task on every pass. Block with a timeout, not forever,
+   so that a stopped receiver is noticed. */
+void uart_rx_service(UART_HandleTypeDef *hu)
+{
+    if (s_rx_stopped) { (void)uart_rx_start(hu); }
 }
 
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *hu, uint16_t size)
@@ -399,7 +473,11 @@ uint8_t uart_read_byte(void) {
 }
 ```
 
-### CAN Transmit and Receive
+### CAN Transmit and Receive (bxCAN: STM32F4 and similar)
+
+Parts with FDCAN (G0, G4, H5, H7, L5, U5) do not have the `HAL_CAN_*` driver. They use
+`HAL_FDCAN_*`, with different handles, filters, and interrupts. Do not port this code by
+renaming the calls.
 
 ```c
 /* Transmit CAN frame */

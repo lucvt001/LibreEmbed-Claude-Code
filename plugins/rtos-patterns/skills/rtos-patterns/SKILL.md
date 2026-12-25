@@ -131,8 +131,8 @@ Critical: **don't use a counting semaphore as a mutex**. Counting semaphores don
 
 1. Build with `-fstack-usage`. Per-function stack usage lands in `.su` files next to each `.o`.
 2. Walk the call graph from each task's entry point. Sum the deepest path.
-3. Add the worst-case ISR preemption stack — sum of ALL ISR stack usages (since any can preempt any task).
-4. For Cortex-M with FPU, add 132 bytes for lazy FP stacking on first FP use.
+3. Add the saved context. On the FreeRTOS Cortex-M4F port that is about 208 bytes for a task that uses the FPU (104-byte hardware frame, 100 bytes saved by PendSV, 4 of alignment) and about 72 bytes for one that does not.
+4. Do not add ISR usage to each task. On FreeRTOS Cortex-M ports, handlers run on the main stack (MSP). Budget the deepest chain of nested ISRs once, in the linker script's main stack. Other RTOSes and ports can differ.
 5. Multiply by 1.3 for safety margin. 1.5 if you're not sure about the ISR worst-case.
 6. Round up to a nice boundary (multiple of 64 or 128 bytes).
 
@@ -230,10 +230,18 @@ static QueueHandle_t s_adc_queue;
 
 typedef struct { uint16_t raw[8]; uint32_t ts_ms; } adc_sample_t;
 
+/* Call before vTaskStartScheduler(). If a task creates the queue, a task that runs
+   first uses a NULL handle. Finish HAL calls that can wait before this; see Anti-patterns. */
+void adc_queue_init(void)
+{
+    s_adc_queue = xQueueCreate(Q_DEPTH, sizeof(adc_sample_t));
+    configASSERT(s_adc_queue != NULL);
+}
+
 /* Producer: ADC sampling task at 100Hz */
 void adc_task(void *arg)
 {
-    s_adc_queue = xQueueCreate(Q_DEPTH, sizeof(adc_sample_t));
+    TickType_t last_wake = xTaskGetTickCount();
 
     for (;;) {
         adc_sample_t s;
@@ -244,7 +252,7 @@ void adc_task(void *arg)
         if (xQueueSend(s_adc_queue, &s, pdMS_TO_TICKS(5)) != pdTRUE) {
             metrics_increment(METRIC_ADC_QUEUE_OVERFLOW);
         }
-        vTaskDelayUntil(&s_last_wake, pdMS_TO_TICKS(10)); /* Precise 100Hz */
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10)); /* Precise 100Hz */
     }
 }
 
@@ -365,6 +373,7 @@ For deadline-based: assign priority by earliest deadline (EDF), but RM is simple
 - **Calling `vTaskDelay` from ISR**: `vTaskDelay` is a task API. ISRs must use `FromISR` variants only.
 - **Using binary semaphore as mutex**: no priority inheritance — causes priority inversion under concurrent access.
 - **Creating tasks inside an ISR**: `xTaskCreate` uses heap (may block). Create all tasks before starting the scheduler.
+- **Waiting on the tick between the first kernel call and the scheduler start**: on the Cortex-M3/M4/M7 ports, creating a task or queue enters a critical section, and the tick interrupt stays masked until `vTaskStartScheduler()`. If the HAL uses the same or another masked interrupt for its time base, `HAL_Delay()` never returns and HAL timeouts never expire, so a missing device hangs the boot. Initialise such peripherals before the first kernel object, or inside a task.
 - **Blocking forever in idle task hook**: the idle hook must return. Use `__WFI()` for sleep, not a loop with conditions.
 
 ## References

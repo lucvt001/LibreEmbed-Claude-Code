@@ -2,6 +2,38 @@
 
 All notable changes to LibreEmbed-Claude-Code.
 
+## [Unreleased] - lucvt001 fork
+
+Changes in this fork for STM32G4 and FreeRTOS work. Every upstream plugin is kept.
+
+### Added
+
+- `firmware-reference`, a plugin with two skills adapted from low-level-dev-skills: `linker-scripts` and `datasheet-and-refmanual-reading`.
+- `stm32g4`, a plugin for facts that hold only for the STM32G4 family. The other plugins stay family-neutral.
+- `stm32g4`: three skills for the G473 and G474 with code. `g4-peripherals` (clock, FDCAN, UART DMA, ADC, flash), `g4-can-stacks` (CANopenNode, DroneCAN, command timeouts) and `g4-build-flash` (CMake template, image size check, USB flashing and logs). Compiled and tested on a PC, not run on hardware.
+- `KNOWN_ISSUES.md`, the problems found in plugins this fork does not install.
+- A decision-table test for the safety hook, run by `scripts/check.sh`.
+- `TOOLCHAIN_SETUP.md`, what to install for STM32G4 work on macOS, Windows and Linux.
+
+### Changed
+
+- `stm32g4`: the skills write, build and test without asking, and ask only about choices that change the code. Edits and build commands are pre-approved, with a settings example to keep that for a project.
+- `stm32g4`: the skills take the PCB as fixed until its next version. Problems are solved in firmware, and hardware changes are only noted for that version.
+- `libre-embed-hooks`: no longer asks because a tool's name contains delete, remove, drop, destroy or force. That also caught PCB design tools.
+- `libre-embed-hooks`: no longer asks before `flash_dfu.py --dry-run`, and the session-start line no longer asks Claude to confirm what the project files already say.
+- `libre-embed-hooks` blocks option-byte writes, read-protection changes, and mass erase; also asks before reset, halt, and CMake flash targets; needs Python 3 for the safety check; and asks when it cannot run.
+
+### Fixed
+
+- `communication-buses`: UART DMA reception restarts after an error, SPI DMA handles start failure and timeout, the 8-bit SPI receive threshold is explained, STM32F4-only code is labelled, and FDCAN filter limits are given per family.
+- `rtos-patterns`: queues, semaphores, and event groups are created before the scheduler starts, and interrupt stack is no longer counted in every task.
+- `memory-management`: no longer includes `heap_5.h`, which does not exist.
+- `debug-trace`: correct method for locating an imprecise bus fault.
+- `communication-buses`: bus-off recovery per controller (STM32 FDCAN needs a software restart), complete I2C bus recovery with pin switching and a result, register reads with a repeated start, and SPI mode advice.
+- `debug-trace`: the fault handler saves a record that survives a reset instead of only stopping; corrected causes for imprecise bus faults and divide by zero.
+- `rtos-patterns`: consistent queue size in the logger example; warning that HAL delays and timeouts stop between the first kernel call and the scheduler start.
+- `stm32g4`: FDCAN bus-off and clock source, and the NMI from half-written flash.
+
 ## [1.1.0] - 2026-09-30
 
 ### Added

@@ -64,7 +64,7 @@ Help engineers design and debug communication bus drivers that survive real-worl
 | 2 | 1 | 0 | High | Falling edge |
 | 3 | 1 | 1 | High | Rising edge |
 
-Most sensors are mode 0 or mode 3. Always verify against the slave's datasheet.
+Many sensors support modes 0 and 3, but power switches, gate drivers and some ADCs need mode 1. Always verify against the slave's datasheet.
 
 **Common quirks**:
 
@@ -126,20 +126,21 @@ For 1 Mbps on 48 MHz peripheral clock:
 **Filter banks**:
 
 - 16-bit mask + 16-bit ID, or 32-bit mask + 32-bit ID per bank
-- STM32 bxCAN has 14 banks; STM32 FDCAN has 128 banks
+- STM32 bxCAN has 14 banks
+- STM32 FDCAN uses filter elements, not banks, and the limits depend on the family: up to 128 standard filters and 64-message RX FIFOs on the H7, but 28 and 3 on the G0, G4, H5, L5 and U5 (`SRAMCAN_*_NBR` in each family's `hal_fdcan.c`). Look them up, and drain shallow FIFOs from the interrupt
 - Configure for the message IDs you actually consume; the rest are dropped at the controller
 
 **Error states**:
 
 - Error active — normal operation, both ACK and error frames sent
 - Error passive — too many TX errors; sends recessive error frames only
-- Bus off — way too many errors; controller stops; recovery requires re-init
-- The driver must handle bus-off recovery (typically: wait, re-init, restart TX)
+- Bus off — way too many errors; controller stops. STM32 FDCAN stays off until software restarts it (`HAL_FDCAN_Stop()`, `HAL_FDCAN_Start()`); bxCAN restarts by itself only with `AutoBusOff = ENABLE`
+- The driver must handle bus-off recovery: detect it, wait, restart, and wait longer after each repeat
 
 **Common quirks**:
 
 - STM32 bxCAN uses a shared SRAM (CAN1 + CAN2 share filter banks)
-- STM32 FDCAN has separate dedicated SRAM that must be initialized
+- STM32 FDCAN keeps its filters and FIFOs in a dedicated message RAM. The layout is configurable on the H7 and fixed on the parts with 28 filters
 - nRF52 has no CAN peripheral — use external MCP2515 over SPI
 
 ### USB
@@ -261,19 +262,21 @@ HAL_StatusTypeDef i2c_read_regs(I2C_HandleTypeDef *hi2c,
                                  uint8_t reg_addr,
                                  uint8_t *buf, uint16_t len)
 {
-    HAL_StatusTypeDef s;
-    s = HAL_I2C_Master_Transmit(hi2c, dev_addr << 1, &reg_addr, 1, 10);
-    if (s != HAL_OK) { return s; }
-    return HAL_I2C_Master_Receive(hi2c, (dev_addr << 1) | 1, buf, len, 10);
+    /* Repeated START between the two parts. Separate transmit and receive calls would send a STOP. */
+    return HAL_I2C_Mem_Read(hi2c, dev_addr << 1, reg_addr, I2C_MEMADD_SIZE_8BIT, buf, len, 10);
 }
 ```
 
 ### SPI
 
-Check the sensor/device datasheet for the timing diagram. Most MEMS sensors use Mode 0 or Mode 3.
+Check the sensor/device datasheet for the timing diagram. Many MEMS sensors support Mode 0 and Mode 3; other parts often need Mode 1.
 
 ```c
-/* STM32 LL: full-duplex SPI transfer (polling) */
+/* STM32 LL: full-duplex SPI transfer (polling).
+   Parts with an SPI FIFO (STM32G4, L4, F0, F3, F7) need this once, before
+   LL_SPI_Enable(). Without it RXNE waits for 16 bits and the second loop hangs:
+     LL_SPI_SetRxFIFOThreshold(spi, LL_SPI_RX_FIFO_TH_QUARTER);
+   Bound both loops with a timeout in production. */
 uint8_t spi_transfer_byte(SPI_TypeDef *spi, uint8_t tx)
 {
     while (!LL_SPI_IsActiveFlag_TXE(spi)) {}
@@ -324,7 +327,8 @@ Flow control: RTS/CTS hardware flow control for high-speed UART (>1Mbit). RTS = 
 - CAN FD: up to 8 Mbit/s data phase, up to 64 bytes per frame, separate arbitration and data bit rates.
 
 ```c
-/* STM32 HAL: configure 500kbit/s CAN1 on APB1 at 42MHz
+/* STM32F4 bxCAN HAL (FDCAN parts use HAL_FDCAN_* instead):
+   configure 500kbit/s CAN1 on APB1 at 42MHz
    HAL Prescaler is the divider itself (BRP register = Prescaler - 1)
    TQ = 6 / 42MHz = ~142.9ns
    Nominal: 1 sync + 11 tseg1 + 2 tseg2 = 14 TQ = 2000ns = 500kbit/s

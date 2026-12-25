@@ -1,0 +1,19 @@
+{
+  "name": "stm32g4",
+  "version": "1.2.0",
+  "description": "STM32G4 support: family facts with their ST sources, drivers for clock, FDCAN, UART, ADC and flash, CANopenNode and DroneCAN on FreeRTOS, and a CMake project template with guarded USB flashing.",
+  "author": {
+    "name": "lucvt001",
+    "url": "https://github.com/lucvt001"
+  },
+  "homepage": "https://github.com/lucvt001/LibreEmbed-Claude-Code",
+  "repository": "https://github.com/lucvt001/LibreEmbed-Claude-Code",
+  "license": "MIT",
+  "keywords": [
+    "embedded",
+    "stm32",
+    "stm32g4",
+    "fdcan",
+    "dmamux"
+  ]
+}
